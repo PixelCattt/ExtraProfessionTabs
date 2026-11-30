@@ -30,7 +30,7 @@ local ICONS = {
     herbalism = "Interface\\Icons\\Trade_Herbalism",
     leatherworking = "Interface\\Icons\\Trade_LeatherWorking",
     mining = "Interface\\Icons\\Trade_Mining",
-    skinning = "Interface\\Icons\\Trade_Skinning",
+    skinning = 134366, -- INV_Misc_Pelt_Wolf_01, the Skinning spell's icon (there is no Trade_Skinning texture in the client)
     tailoring = "Interface\\Icons\\Trade_Tailoring",
 }
 
