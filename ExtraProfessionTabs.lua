@@ -30,7 +30,7 @@ local ICONS = {
     herbalism = "Interface\\Icons\\Trade_Herbalism",
     leatherworking = "Interface\\Icons\\Trade_LeatherWorking",
     mining = "Interface\\Icons\\Trade_Mining",
-    skinning = "Interface\\Icons\\Trade_Skinning",
+    skinning = "Interface\\Icons\\INV_Misc_Pelt_Wolf_01",
     tailoring = "Interface\\Icons\\Trade_Tailoring",
 }
 
