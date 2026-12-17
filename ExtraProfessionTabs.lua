@@ -1,4 +1,3 @@
--- Constants and shared state.
 local ADDON_NAME = ...
 local FRAME_NAME = "ProfessionsFrame"
 local BUTTON_SIZE = 40
@@ -46,6 +45,24 @@ local rail
 local scrollFrame
 local scrollChild
 local scanQueued = false
+
+local debugMode = false
+local DEBUG_PRIMARY_PROFESSIONS = {
+    { professionType = "alchemy", name = "Alchemy" },
+    { professionType = "blacksmithing", name = "Blacksmithing" },
+    { professionType = "enchanting", name = "Enchanting" },
+    { professionType = "engineering", name = "Engineering" },
+    { professionType = "herbalism", name = "Herbalism" },
+    { professionType = "leatherworking", name = "Leatherworking" },
+    { professionType = "mining", name = "Mining" },
+    { professionType = "skinning", name = "Skinning" },
+    { professionType = "tailoring", name = "Tailoring" },
+}
+local DEBUG_SECONDARY_CARDS = {
+    { name = "Cooking", atlas = "Profession-overview-card-generic-cooking", icon = "Interface\\Icons\\INV_Misc_Food_15" },
+    { name = "Fishing", atlas = "Profession-overview-card-generic-fishing", icon = "Interface\\Icons\\Trade_Fishing" },
+    { name = "First Aid", atlas = "Profession-overview-card-generic-firstaid", icon = "Interface\\Icons\\Spell_Holy_SealOfSacrifice" },
+}
 
 -- Copy native rank-label styling so custom bars match Blizzard.
 local function CopyFontStringStyle(source, target)
@@ -195,8 +212,29 @@ local function GetCanonicalSkillLineID(skillLineID, info)
     return skillLineID
 end
 
+local function BuildDebugProfessions()
+    local found = {}
+    for _, entry in ipairs(DEBUG_PRIMARY_PROFESSIONS) do
+        found[#found + 1] = {
+            professionType = entry.professionType,
+            skillLineID = nil,
+            professionIndex = nil,
+            name = entry.name,
+            rank = 250,
+            maxRank = 500,
+            debug = true,
+        }
+    end
+    return found
+end
+
 -- Scan learned lines and keep one entry per primary profession type.
 local function ScanExtraProfessions()
+    if debugMode then
+        extraProfessions = BuildDebugProfessions()
+        return
+    end
+
     BuildProfessionSkillLineSets()
     local foundByType = {}
     local found = {}
@@ -289,8 +327,13 @@ end
 local function OpenProfessionFromTab(self, mouseButton, upInside)
     if mouseButton ~= "LeftButton" or not upInside then return end
     local profession = self.profession
+    if profession and profession.debug then
+        SetCustomSelection(self)
+        print("|cff55ff55Extra Profession Tabs:|r Debug Tab for " .. (profession.name or "profession") .. ".")
+        return
+    end
     if not profession or not C_TradeSkillUI or not C_TradeSkillUI.OpenTradeSkill then
-        print("|cffff5555Extra Profession Tabs:|r This client does not expose C_TradeSkillUI.OpenTradeSkill.")
+        print("|cffff5555Extra Profession Tabs:|r This Client does not Expose \"C_TradeSkillUI.OpenTradeSkill\".")
         return
     end
 
@@ -313,7 +356,7 @@ local function OpenProfessionFromTab(self, mouseButton, upInside)
 
     local ok, opened = pcall(C_TradeSkillUI.OpenTradeSkill, profession.skillLineID)
     if not ok or opened == false then
-        print("|cffff5555Extra Profession Tabs:|r Could not open " .. profession.name .. " (skill line " .. profession.skillLineID .. ").")
+        print("|cffff5555Extra Profession Tabs:|r Could not Open " .. profession.name .. " (Skill ID: " .. profession.skillLineID .. ").")
     end
 end
 
@@ -373,9 +416,10 @@ local function HasNativeTabIcon(tab)
     return nil
 end
 local function RefreshButtons()
+    if InCombatLockdown() then return end
     EnsureRail(professionsFrame)
     PositionRailAfterNativeTabs()
-    if #extraProfessions <= 2 or not nativeTabTemplate then return end
+    if (not debugMode and #extraProfessions <= 2) or not nativeTabTemplate then return end
 
     local pitch = BUTTON_SPACING
     for index, profession in ipairs(extraProfessions) do
@@ -448,79 +492,429 @@ local function ResolveProfessionBookContent()
     end
 end
 
-local function EnsureBookScroll(book, content)
-    local state = book._extraProfessionScroll
-    if not state then
-        local scrollFrame = CreateFrame("ScrollFrame", nil, book, "UIPanelScrollFrameTemplate")
-        scrollFrame:ClearAllPoints()
-        -- Keep the book header outside the scroll viewport.
-        scrollFrame:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -41)
-        -- Leave room for the scrollbar inside the content frame.
-        scrollFrame:SetPoint("BOTTOMRIGHT", content, "BOTTOMRIGHT", -20, 10)
-        scrollFrame:SetFrameLevel(content:GetFrameLevel() + 2)
+-- Our own bookkeeping. Nothing below ever writes into Blizzard's tables or frames
+-- (book, content, native cards): Blizzard's Update() reads content.PrimaryProfessionN
+-- directly, so a value planted there taints that code path and later trips
+-- "attempt to compare ... secret number ... tainted by ExtraProfessionTabs".
+local bookScrollStates = setmetatable({}, { __mode = "k" })
+local secondaryCards = {}
+local pendingRefresh = false
+local reportedMessages = {}
 
-        local scrollBar = scrollFrame.ScrollBar
-        if scrollBar then
-            scrollBar:ClearAllPoints()
-            scrollBar:SetPoint("TOPLEFT", scrollFrame, "TOPRIGHT", -2.5, -2)
-            scrollBar:SetPoint("BOTTOMLEFT", scrollFrame, "BOTTOMRIGHT", -2.5, 11)
-        end
+-- Same order and artwork as Blizzard's SecondaryProfession1..3 (cooking, fishing, first aid).
+local SECONDARY_CARDS = {
+    { atlas = "Profession-overview-card-generic-cooking", header = "PROFESSIONS_COOKING", missing = "PROFESSIONS_COOKING_MISSING" },
+    { atlas = "Profession-overview-card-generic-fishing", header = "PROFESSIONS_FISHING", missing = "PROFESSIONS_FISHING_MISSING" },
+    { atlas = "Profession-overview-card-generic-firstaid", header = "PROFESSIONS_FIRST_AID", missing = "PROFESSIONS_FIRST_AID_MISSING" },
+}
 
-        scrollFrame:EnableMouseWheel(true)
-        if scrollFrame.SetPropagateMouseWheel then scrollFrame:SetPropagateMouseWheel(true) end
-        scrollFrame:SetScript("OnMouseWheel", function(self, delta)
-            local current = self:GetVerticalScroll() or 0
-            local scrollState = book._extraProfessionScroll
-            local maximum = (scrollState and scrollState.maxScroll) or self:GetVerticalScrollRange() or 0
-            self:SetVerticalScroll(math.max(0, math.min(maximum, current - (delta * 48))))
-        end)
+local function ReportOnce(message)
+    if reportedMessages[message] then return end
+    reportedMessages[message] = true
+    print("|cffff5555Extra Profession Tabs:|r " .. message)
+end
 
-        local scrollChild = CreateFrame("Frame", nil, scrollFrame)
-        scrollChild:SetPoint("TOPLEFT", scrollFrame, "TOPLEFT", 0, 0)
-        scrollChild:SetWidth(math.max(1, scrollFrame:GetWidth()))
-        scrollFrame:SetScrollChild(scrollChild)
-
-        state = { frame = scrollFrame, child = scrollChild, content = content, scrollBar = scrollBar, maxScroll = 0 }
-        book._extraProfessionScroll = state
-
-        for index = 1, 2 do
-            local card = content["PrimaryProfession" .. index]
-            if card then
-                card:Hide()
-                card:SetParent(content)
-            end
-        end
-        for index = 3, 30 do
-            local card = content["PrimaryProfession" .. index]
-            if card and card.SetParent then
-                bookProfessionFrames[index] = card
-                maxBookProfessionCardIndex = math.max(maxBookProfessionCardIndex, index)
-            end
-        end
-        for index = 1, 3 do
-            local card = content["SecondaryProfession" .. index]
-            if card then card:SetParent(scrollChild) end
-        end
-        for _, card in pairs(bookProfessionFrames) do
-            if type(card) == "table" and card.SetParent then card:SetParent(scrollChild) end
-        end
-        scrollFrame:Show()
+-- We draw our own scrollbar and hide Blizzard's: it is driven only by the range we
+-- compute, so the thumb always agrees with the mouse wheel and the real content height.
+local function PushScrollBar(state)
+    local frame = state.frame
+    if not frame then return end
+    local maximum = math.max(0, state.maxScroll or 0)
+    local current = math.min(frame:GetVerticalScroll() or 0, maximum)
+    local viewport = math.max(1, frame:GetHeight() or 1)
+    state.updatingBar = true
+    if state.helper then
+        -- The helper's range is exactly the content range, so Blizzard's own scrollbar
+        -- (look, hover, drag, thumb size) is right without any special handling.
+        state.helperChild:SetSize(1, viewport + maximum)
+        state.helper:UpdateScrollChildRect()
+        state.helper:SetVerticalScroll(current)
+    elseif state.customBar then
+        local bar = state.customBar
+        bar:SetMinMaxValues(0, maximum)
+        bar:SetValue(current)
+        local trackHeight = math.max(1, bar:GetHeight() or 1)
+        local thumbHeight = math.max(24, math.min(trackHeight, trackHeight * viewport / (viewport + maximum)))
+        state.thumb:SetHeight(thumbHeight)
+        bar:SetShown(maximum > 0.5)
     end
+    state.updatingBar = false
+end
+
+local function CreateCustomScrollBar(state, parent)
+    local bar = CreateFrame("Slider", nil, parent)
+    bar:SetOrientation("VERTICAL")
+    bar:SetWidth(8)
+    bar:SetPoint("TOPLEFT", state.frame, "TOPRIGHT", 3, -5)
+    bar:SetPoint("BOTTOMLEFT", state.frame, "BOTTOMRIGHT", 3, 5)
+    bar:SetFrameLevel(state.frame:GetFrameLevel() + 3)
+
+    local track = bar:CreateTexture(nil, "BACKGROUND")
+    track:SetAllPoints(bar)
+    track:SetColorTexture(0, 0, 0, 0.35)
+
+    local thumb = bar:CreateTexture(nil, "OVERLAY")
+    thumb:SetColorTexture(0.8, 0.8, 0.8, 0.55)
+    thumb:SetSize(8, 40)
+    bar:SetThumbTexture(thumb)
+    bar:SetValueStep(1)
+    bar:EnableMouse(true)
+    bar:SetMinMaxValues(0, 0)
+    bar:SetValue(0)
+
+    state.customBar = bar
+    state.thumb = thumb
+    bar:SetScript("OnValueChanged", function(_, value)
+        if state.updatingBar then return end
+        state.frame:SetVerticalScroll(math.min(value, state.maxScroll or value))
+    end)
+end
+
+local function EnsureBookScroll(book, content)
+    local state = bookScrollStates[book]
+    if state then return state end
+
+    -- A secure holder lets Blizzard's own state driver hide our cards in combat (an addon
+    -- may not hide/move frames that contain secure spell buttons once combat has started).
+    local holderOk, holder = pcall(CreateFrame, "Frame", nil, book, "SecureHandlerStateTemplate")
+    if not holderOk then holder = nil end
+    if holder then
+        holder:SetPoint("TOPLEFT", content, "TOPLEFT", 0, 0)
+        holder:SetPoint("BOTTOMRIGHT", content, "BOTTOMRIGHT", 0, 0)
+        holder:SetFrameLevel(content:GetFrameLevel() + 1)
+    end
+
+    local scrollFrame = CreateFrame("ScrollFrame", nil, holder or book, "ScrollFrameTemplate")
+    scrollFrame:ClearAllPoints()
+    -- Keep the book header outside the scroll viewport.
+    scrollFrame:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -30)
+    -- Leave room for the Forever scrollbar inside the content frame.
+    scrollFrame:SetPoint("BOTTOMRIGHT", content, "BOTTOMRIGHT", -20, 11)
+    scrollFrame:SetFrameLevel(content:GetFrameLevel() + 2)
+
+    local scrollBar = scrollFrame.ScrollBar
+    if scrollBar then
+        scrollBar:ClearAllPoints()
+        -- Align the Forever scrollbar top-to-bottom with the scrollframe.
+        scrollBar:SetPoint("TOPLEFT", scrollFrame, "TOPRIGHT", -2.5, -5)
+        scrollBar:SetPoint("BOTTOMLEFT", scrollFrame, "BOTTOMRIGHT", -2.5, 5)
+    end
+
+    local scrollChild = CreateFrame("Frame", nil, scrollFrame)
+    scrollChild:SetPoint("TOPLEFT", scrollFrame, "TOPLEFT", 0, 0)
+    scrollChild:SetWidth(math.max(1, scrollFrame:GetWidth()))
+    scrollFrame:SetScrollChild(scrollChild)
+
+    state = { holder = holder, frame = scrollFrame, child = scrollChild, content = content, scrollBar = scrollBar, maxScroll = 0 }
+    bookScrollStates[book] = state
+
+    if scrollBar then
+        scrollBar:SetAlpha(0)
+        scrollBar:EnableMouse(false)
+        scrollBar:Hide()
+        scrollBar:HookScript("OnShow", function(self) self:Hide() end)
+    end
+
+    -- Helper: a second, empty Blizzard scroll frame whose range we set to exactly the
+    -- content range. Its stock scrollbar is the one the player sees and drags.
+    local helperOk, helper = pcall(CreateFrame, "ScrollFrame", nil, holder or book, "ScrollFrameTemplate")
+    if helperOk and helper and helper.ScrollBar then
+        helper:ClearAllPoints()
+        helper:SetPoint("TOPRIGHT", scrollFrame, "TOPRIGHT", 0, 0)
+        helper:SetPoint("BOTTOMRIGHT", scrollFrame, "BOTTOMRIGHT", 0, 0)
+        helper:SetWidth(1)
+        helper:SetFrameLevel(scrollFrame:GetFrameLevel() + 3)
+        helper:EnableMouse(false)
+        local helperChild = CreateFrame("Frame", nil, helper)
+        helperChild:SetPoint("TOPLEFT", helper, "TOPLEFT", 0, 0)
+        helperChild:SetSize(1, 1)
+        helper:SetScrollChild(helperChild)
+        helper.ScrollBar:ClearAllPoints()
+        helper.ScrollBar:SetPoint("TOPLEFT", scrollFrame, "TOPRIGHT", -2.5, -5)
+        helper.ScrollBar:SetPoint("BOTTOMLEFT", scrollFrame, "BOTTOMRIGHT", -2.5, 5)
+        state.helper, state.helperChild = helper, helperChild
+        -- Dragging Blizzard's bar scrolls the real frame.
+        helper:HookScript("OnVerticalScroll", function(_, offset)
+            if state.updatingBar then return end
+            state.updatingBar = true
+            scrollFrame:SetVerticalScroll(math.max(0, math.min(offset or 0, state.maxScroll or 0)))
+            state.updatingBar = false
+        end)
+    else
+        CreateCustomScrollBar(state, holder or book)
+    end
+
+    scrollFrame:EnableMouseWheel(true)
+    if scrollFrame.SetPropagateMouseWheel then scrollFrame:SetPropagateMouseWheel(true) end
+    scrollFrame:SetScript("OnMouseWheel", function(self, delta)
+        local current = self:GetVerticalScroll() or 0
+        local maximum = state.maxScroll or self:GetVerticalScrollRange() or 0
+        self:SetVerticalScroll(math.max(0, math.min(maximum, current - (delta * 48))))
+    end)
+    -- The scrollbar can report a taller range than the content; never scroll past the cards.
+    scrollFrame:HookScript("OnVerticalScroll", function(self, offset)
+        local maximum = state.maxScroll
+        if maximum and (offset or 0) > maximum + 0.5 then
+            self:SetVerticalScroll(maximum)
+        end
+        if state.helper then
+            if not state.updatingBar then
+                state.updatingBar = true
+                state.helper:SetVerticalScroll(math.min(self:GetVerticalScroll() or 0, state.maxScroll or 0))
+                state.updatingBar = false
+            end
+        elseif not state.updatingBar then
+            PushScrollBar(state)
+        end
+    end)
+    -- Blizzard's scroll code resets the bar's range whenever the frame's range changes;
+    -- put ours back right after it.
+    scrollFrame:HookScript("OnScrollRangeChanged", function()
+        PushScrollBar(state)
+    end)
+    scrollFrame:Show()
     return state
 end
 
-local function RefreshBookProfessionPanels()
-    if not professionsFrame then return end
-    local book, content = ResolveProfessionBookContent()
-    local formatter = book and (book.FormatProfession or (ProfessionsBookFrameMixin and ProfessionsBookFrameMixin.FormatProfession))
-    if not (book and content and content.PrimaryProfession1 and content.PrimaryProfession2 and formatter) then return end
+-- Fill a card's rank bar from the legacy profession data (the same data Blizzard's
+-- FormatProfession reads), in case C_TradeSkillUI has nothing for this profession.
+-- Blizzard's rank bar picks its custom per-profession fill from the profession identity in the
+-- info table it is given, so look up Blizzard's own record for this profession by name.
+local function ResolveProfessionStyle(name)
+    local wanted = Normalize(name or "")
+    if wanted == "" then return nil, nil end
+    local professionEnum
+    if Enum and Enum.Profession then
+        for key, value in pairs(Enum.Profession) do
+            if Normalize(key) == wanted then professionEnum = value break end
+        end
+    end
+    local skillLine
+    if professionEnum and C_TradeSkillUI and C_TradeSkillUI.GetProfessionSkillLineID then
+        local ok, id = pcall(C_TradeSkillUI.GetProfessionSkillLineID, professionEnum)
+        if ok then skillLine = id end
+    end
+    return professionEnum, skillLine
+end
 
-    if #extraProfessions <= 2 then return end
+-- Fill a card's rank bar from explicit values (merged with Blizzard's data when it has any).
+-- force = true always shows the given numbers (debug mode).
+local function ApplyRankBarValues(card, rank, maxRank, modifier, skillLine, name, textFormat, force)
+    local bar = card.StatusBar
+    if not bar then return end
+    rank, maxRank = rank or 0, maxRank or 0
+
+    local professionEnum, styleSkillLine = ResolveProfessionStyle(name)
+    skillLine = skillLine or styleSkillLine
+
+    local info
+    if skillLine and C_TradeSkillUI and C_TradeSkillUI.GetProfessionInfoBySkillLineID then
+        local ok, result = pcall(C_TradeSkillUI.GetProfessionInfoBySkillLineID, skillLine)
+        if ok and type(result) == "table" then info = result end
+    end
+    info = info or {}
+    if force or ((info.skillLevel or 0) == 0 and (info.maxSkillLevel or 0) == 0) then
+        info.skillLevel, info.maxSkillLevel, info.skillModifier = rank, maxRank, modifier or 0
+    end
+    info.profession = info.profession or professionEnum
+    info.professionID = info.professionID or skillLine
+    info.professionName = info.professionName or name
+
+    if bar.Update then pcall(bar.Update, bar, info) end
+    if bar.SetMinMaxValues and bar.SetValue then
+        pcall(function()
+            bar:SetMinMaxValues(0, math.max(1, maxRank))
+            bar:SetValue(rank)
+        end)
+    end
+    bar:Show()
+
+    local rankText = FindStatusBarRankText(bar, rank, maxRank)
+    if not rankText and bar.CreateFontString then
+        rankText = bar._eptRankText or bar:CreateFontString(nil, "OVERLAY", "TextStatusBarText")
+    end
+    if rankText then
+        bar._eptRankText = rankText
+        rankText:ClearAllPoints()
+        rankText:SetPoint("CENTER", bar, "CENTER", 0, 0)
+        if textFormat == "named" and name then
+            rankText:SetText(string.format("%s %d/%d", name, rank, maxRank))
+        else
+            rankText:SetText(string.format("%d/%d", rank, maxRank))
+        end
+        rankText:Show()
+    end
+end
+
+local function ApplySecondaryRankBar(card, professionIndex)
+    if not (professionIndex and _G.GetProfessionInfo) then return end
+    local name, _, rank, maxRank, _, _, skillLine, modifier = _G.GetProfessionInfo(professionIndex)
+    ApplyRankBarValues(card, rank, maxRank, modifier, skillLine, name)
+end
+
+-- Debug cards: run Blizzard's own FormatProfession on one of the character's REAL profession
+-- slots (this sets up the card art, spell buttons, name, rank bar and hides the "missing
+-- profession" text exactly like a real card), then re-skin it as the fake profession.
+local function GetRealProfessionIndexes()
+    local list = {}
+    if _G.GetProfessions then
+        local values = { _G.GetProfessions() }
+        for slot = 1, 5 do
+            if values[slot] then list[#list + 1] = values[slot] end
+        end
+    end
+    return list
+end
+
+local function FormatDebugBase(book, formatter, card, slot)
+    local real = GetRealProfessionIndexes()
+    if formatter and #real > 0 then
+        local ok = pcall(formatter, book, card, real[((slot - 1) % #real) + 1])
+        if ok then return true end
+    end
+    -- No real profession to borrow: at least hide the "missing profession" placeholder text.
+    if card.missingHeader then card.missingHeader:Hide() end
+    if card.missingText then card.missingText:Hide() end
+    return false
+end
+
+local function SetDebugIcon(card, icon)
+    local button = card.SpellButton1
+    if not button then return end
+    local texture = button.IconTexture or button.iconTexture or button.Icon
+    if texture and texture.SetTexture and icon then texture:SetTexture(icon) end
+    if button.Show then button:Show() end
+end
+
+local function ApplyDebugPrimaryCard(book, formatter, card, profession, slot)
+    FormatDebugBase(book, formatter, card, slot)
+    if card.ProfessionName and card.ProfessionName.SetText then
+        card.ProfessionName:SetText(profession.name or "")
+    end
+    if card.Background and card.Background.SetAtlas then
+        local atlas = "Profession-overview-Card-" .. (profession.name or "")
+        if not (C_Texture and C_Texture.GetAtlasInfo) or C_Texture.GetAtlasInfo(atlas) then
+            pcall(card.Background.SetAtlas, card.Background, atlas)
+        end
+    end
+    SetDebugIcon(card, ICONS[profession.professionType])
+    ApplyRankBarValues(card, profession.rank or 250, profession.maxRank or 500, 0, nil, profession.name, "named", true)
+end
+
+local function ApplyDebugSecondaryCard(book, formatter, card, definition, slot)
+    FormatDebugBase(book, formatter, card, slot)
+    if card.ProfessionName and card.ProfessionName.SetText then
+        card.ProfessionName:SetText(definition.name or "")
+    end
+    -- Background keeps the per-slot generic atlas set when the card was created.
+    SetDebugIcon(card, definition.icon)
+    ApplyRankBarValues(card, 250, 500, 0, nil, definition.name, nil, true)
+end
+
+local function CreatePrimaryCard(parent)
+    return CreateFrame("Frame", nil, parent, "PrimaryProfessionTemplate")
+end
+
+local function CreateSecondaryCard(parent, definition)
+    local card = CreateFrame("Frame", nil, parent, "SecondaryProfessionTemplate")
+    if card.Background and card.Background.SetAtlas then
+        pcall(card.Background.SetAtlas, card.Background, definition.atlas, true)
+    end
+    if card.missingHeader then card.missingHeader:SetText(_G[definition.header] or "") end
+    if card.missingText then card.missingText:SetText(_G[definition.missing] or "") end
+    return card
+end
+
+local function NativeCards(content)
+    local cards = {}
+    for index = 1, 2 do cards[#cards + 1] = content["PrimaryProfession" .. index] end
+    for index = 1, 3 do cards[#cards + 1] = content["SecondaryProfession" .. index] end
+    return cards
+end
+
+-- In combat Blizzard's default cards are shown and ours hidden; afterwards it flips back.
+-- This is done by Blizzard's secure state-driver code, so combat lockdown does not block it.
+local function EnableCombatSwap(state, content)
+    if state.swapActive or not (state.holder and _G.RegisterStateDriver) then return end
+    state.swapActive = true
+    RegisterStateDriver(state.holder, "visibility", "[combat] hide; show")
+    for _, native in pairs(NativeCards(content)) do
+        RegisterStateDriver(native, "visibility", "[combat] show; hide")
+    end
+end
+
+local function DisableCombatSwap(state, content)
+    if not state.swapActive then return end
+    state.swapActive = false
+    UnregisterStateDriver(state.holder, "visibility")
+    state.holder:Hide()
+    for _, native in pairs(NativeCards(content)) do
+        UnregisterStateDriver(native, "visibility")
+        native:Show()
+    end
+end
+
+-- Make the scrollbar's own range match the content so the thumb reaches the bottom exactly
+-- where the cards end. Layout settles a moment later, so correct it in a few small steps.
+local function SyncScrollRange(state, target)
+    state.targetRange = target
+    if state.syncing or not (C_Timer and C_Timer.After) then return end
+    state.syncing = true
+    local function step(remaining)
+        C_Timer.After(0.1, function()
+            if InCombatLockdown() then state.syncing = false return end
+            local frame, child = state.frame, state.child
+            frame:UpdateScrollChildRect()
+            local diff = (frame:GetVerticalScrollRange() or 0) - state.targetRange
+            if math.abs(diff) >= 1 and remaining > 0 then
+                child:SetHeight(math.max(1, child:GetHeight() - diff))
+                step(remaining - 1)
+                return
+            end
+            state.syncing = false
+            state.maxScroll = state.targetRange
+            if (frame:GetVerticalScroll() or 0) > state.maxScroll then
+                frame:SetVerticalScroll(state.maxScroll)
+            end
+            PushScrollBar(state)
+        end)
+    end
+    step(3)
+end
+
+local function RefreshBookProfessionPanelsUnsafe()
+    if not professionsFrame then return end
+    -- Leave Blizzard's UI completely alone in combat; refresh once combat ends.
+    if InCombatLockdown() then
+        pendingRefresh = true
+        return
+    end
+    local book, content = ResolveProfessionBookContent()
+    if not (book and content and content.PrimaryProfession1 and content.PrimaryProfession2) then return end
+    local formatter = book and (book.FormatProfession or (ProfessionsBookFrameMixin and ProfessionsBookFrameMixin.FormatProfession))
+    if not debugMode and not formatter then return end
+
+    if not debugMode and #extraProfessions <= 2 then
+        local existing = bookScrollStates[book]
+        if existing then
+            DisableCombatSwap(existing, content)
+            if existing.frame then existing.frame:Hide() end
+        end
+        for index = 1, maxBookProfessionCardIndex do
+            local card = bookProfessionFrames[index]
+            if card then card:Hide() end
+        end
+        for _, card in ipairs(secondaryCards) do
+            if card then card:Hide() end
+        end
+        return
+    end
 
     local state = EnsureBookScroll(book, content)
+    EnableCombatSwap(state, content)
     local scrollFrame = state.frame
     local scrollChild = state.child
-    scrollFrame:SetShown(book:IsShown())
+    scrollFrame:Show()
     local viewportWidth = math.max(1, scrollFrame:GetWidth())
     scrollChild:SetWidth(viewportWidth)
     local primaryCardWidth = viewportWidth * 0.975
@@ -530,31 +924,25 @@ local function RefreshBookProfessionPanels()
     local primaryStyleText
     local primaryCards = {}
 
-    -- Hide stale native primary cards left on the persistent book frame.
+    -- Native cards are only hidden: never reparented, replaced or written to.
     for index = 1, 2 do
-        local oldCard = content["PrimaryProfession" .. index]
-        if oldCard and not oldCard._eptReplacementCard then
-            oldCard:Hide()
-        end
+        local nativeCard = content["PrimaryProfession" .. index]
+        if nativeCard then nativeCard:Hide() end
+    end
+    for index = 1, 3 do
+        local nativeCard = content["SecondaryProfession" .. index]
+        if nativeCard then nativeCard:Hide() end
     end
 
     for index, profession in ipairs(extraProfessions) do
         local card = bookProfessionFrames[index]
         if not card then
-            local existingCard = content["PrimaryProfession" .. index]
-            if existingCard and (existingCard._eptReplacementCard or index > 2) then
-                card = existingCard
-            end
+            card = CreatePrimaryCard(scrollChild)
+            bookProfessionFrames[index] = card
         end
-        if not card then
-            card = CreateFrame("Frame", nil, scrollChild, "PrimaryProfessionTemplate")
-        end
-        bookProfessionFrames[index] = card
         maxBookProfessionCardIndex = math.max(maxBookProfessionCardIndex, index)
-        content["PrimaryProfession" .. index] = card
         primaryCards[index] = card
 
-        card:SetParent(scrollChild)
         card:SetWidth(primaryCardWidth)
         card:ClearAllPoints()
         if previous then
@@ -565,16 +953,17 @@ local function RefreshBookProfessionPanels()
         card:Show()
         previous = card
 
-        local ok, err = pcall(formatter, book, card, profession.professionIndex)
-        if not ok then
-            card:Hide()
-            if not card._eptFormatErrorShown then
-                card._eptFormatErrorShown = true
-                print("|cffff5555Extra Profession Tabs:|r Could not format " .. profession.name .. " in the professions book: " .. tostring(err))
+        if profession.debug then
+            ApplyDebugPrimaryCard(book, formatter, card, profession, index)
+        else
+            local ok, err = pcall(formatter, book, card, profession.professionIndex)
+            if not ok then
+                card:Hide()
+                ReportOnce("Could not format " .. profession.name .. " in the professions book: " .. tostring(err))
             end
-        end
-        if book.UpdateStatusBar then
-            pcall(book.UpdateStatusBar, book, card, profession.rank or 0, profession.maxRank or 0, 0)
+            if book.UpdateStatusBar then
+                pcall(book.UpdateStatusBar, book, card, profession.rank or 0, profession.maxRank or 0, 0)
+            end
         end
 
         local statusBar = card.StatusBar
@@ -604,40 +993,47 @@ local function RefreshBookProfessionPanels()
         if card then card:Hide() end
     end
 
-    local secondary1 = content.SecondaryProfession1
-    local secondary2 = content.SecondaryProfession2
-    local secondary3 = content.SecondaryProfession3
-    local secondaryOriginalWidth1 = secondary1 and (secondary1._eptOriginalWidth or secondary1:GetWidth()) or 225
-    local secondaryOriginalWidth2 = secondary2 and (secondary2._eptOriginalWidth or secondary2:GetWidth()) or secondaryOriginalWidth1
-    local secondaryOriginalWidth3 = secondary3 and (secondary3._eptOriginalWidth or secondary3:GetWidth()) or secondaryOriginalWidth1
-    if secondary1 then secondary1._eptOriginalWidth = secondaryOriginalWidth1 end
-    if secondary2 then secondary2._eptOriginalWidth = secondaryOriginalWidth2 end
-    if secondary3 then secondary3._eptOriginalWidth = secondaryOriginalWidth3 end
+    -- Secondary cards: our own copies of Blizzard's three, filled the way Blizzard's
+    -- Update() does it (GetProfessions() returns prof1, prof2, firstaid, fishing, cooking).
+    local secondaryIndexes = {}
+    if _G.GetProfessions then
+        local _, _, firstAidIndex, fishingIndex, cookingIndex = _G.GetProfessions()
+        secondaryIndexes[1], secondaryIndexes[2], secondaryIndexes[3] = cookingIndex, fishingIndex, firstAidIndex
+    end
 
     local secondaryTotalWidth = viewportWidth * 0.975
-    local originalTotalWidth = secondaryOriginalWidth1 + secondaryOriginalWidth2 + secondaryOriginalWidth3
-    local secondaryWidth1 = secondaryTotalWidth * (secondaryOriginalWidth1 / originalTotalWidth)
-    local secondaryWidth2 = secondaryTotalWidth * (secondaryOriginalWidth2 / originalTotalWidth)
-    local secondaryWidth3 = secondaryTotalWidth - secondaryWidth1 - secondaryWidth2
+    local secondaryWidth = secondaryTotalWidth / #SECONDARY_CARDS
     local secondaryInset = (viewportWidth - secondaryTotalWidth) / 2
     local lastPrimary = primaryCards[#primaryCards]
-    if secondary1 then
-        secondary1:SetParent(scrollChild)
-        secondary1:SetWidth(secondaryWidth1)
-        secondary1:ClearAllPoints()
-        secondary1:SetPoint("TOPLEFT", lastPrimary, "BOTTOMLEFT", secondaryInset - primaryCardInset, 4)
-    end
-    if secondary2 and secondary1 then
-        secondary2:SetParent(scrollChild)
-        secondary2:SetWidth(secondaryWidth2)
-        secondary2:ClearAllPoints()
-        secondary2:SetPoint("TOPLEFT", secondary1, "TOPRIGHT", 0, 0)
-    end
-    if secondary3 and secondary2 then
-        secondary3:SetParent(scrollChild)
-        secondary3:SetWidth(secondaryWidth3)
-        secondary3:ClearAllPoints()
-        secondary3:SetPoint("TOPLEFT", secondary2, "TOPRIGHT", 0, 0)
+    local secondaryHeight = 0
+    local previousSecondary
+    for slot, definition in ipairs(SECONDARY_CARDS) do
+        local card = secondaryCards[slot]
+        if not card then
+            card = CreateSecondaryCard(scrollChild, definition)
+            secondaryCards[slot] = card
+        end
+        card:SetWidth(secondaryWidth)
+        card:ClearAllPoints()
+        if previousSecondary then
+            card:SetPoint("TOPLEFT", previousSecondary, "TOPRIGHT", 0, 0)
+        else
+            card:SetPoint("TOPLEFT", lastPrimary, "BOTTOMLEFT", secondaryInset - primaryCardInset, -5)
+        end
+        card:Show()
+        previousSecondary = card
+
+        if debugMode then
+            ApplyDebugSecondaryCard(book, formatter, card, DEBUG_SECONDARY_CARDS[slot], slot)
+        else
+            -- A nil index makes Blizzard show its own "not learned" text for that slot.
+            local ok, err = pcall(formatter, book, card, secondaryIndexes[slot])
+            if not ok then
+                ReportOnce("Could not format secondary profession slot " .. slot .. ": " .. tostring(err))
+            end
+            if ok then pcall(ApplySecondaryRankBar, card, secondaryIndexes[slot]) end
+        end
+        secondaryHeight = math.max(secondaryHeight, card:GetHeight() or 0)
     end
 
     local primaryStackHeight = 0
@@ -645,13 +1041,7 @@ local function RefreshBookProfessionPanels()
         primaryStackHeight = primaryStackHeight + (card:GetHeight() or 142)
     end
     primaryStackHeight = primaryStackHeight - ((#primaryCards - 1) * primaryCardGap)
-    local secondaryHeight = 0
-    for _, card in ipairs({ secondary1, secondary2, secondary3 }) do
-        if card and card:IsShown() then
-            secondaryHeight = math.max(secondaryHeight, card:GetHeight() or 0)
-        end
-    end
-    local contentHeight = primaryStackHeight - 4 + secondaryHeight
+    local contentHeight = primaryStackHeight + 5 + secondaryHeight
     scrollChild:SetHeight(math.max(1, contentHeight))
     scrollFrame:SetScrollChild(scrollChild)
     scrollFrame:UpdateScrollChildRect()
@@ -660,8 +1050,15 @@ local function RefreshBookProfessionPanels()
     local actualRange = math.max(0, scrollFrame:GetVerticalScrollRange() or 0)
     state.maxScroll = math.min(nativeRange, actualRange)
     scrollFrame:SetVerticalScroll(math.min(scrollFrame:GetVerticalScroll() or 0, state.maxScroll))
-    if state.scrollBar and state.scrollBar.SetMinMaxValues then
-        state.scrollBar:SetMinMaxValues(0, state.maxScroll)
+    PushScrollBar(state)
+    SyncScrollRange(state, nativeRange)
+end
+
+-- Never let a layout error break the profession window; say what failed (once) instead.
+local function RefreshBookProfessionPanels()
+    local ok, err = pcall(RefreshBookProfessionPanelsUnsafe)
+    if not ok then
+        ReportOnce("Layout failed: " .. tostring(err))
     end
 end
 -- Reapply layout when the book or its content changes size or appears.
@@ -696,14 +1093,19 @@ end
 
 local function UpdateRailVisibility()
     if not professionsFrame then return end
-    if #extraProfessions <= 2 then
+    if not debugMode and #extraProfessions <= 2 then
         if rail then rail:Hide() end
         return
     end
     if professionsFrame:IsShown() then
-        RefreshButtons()
-        HookBookPanels()
-        RefreshBookProfessionPanels()
+        if InCombatLockdown() then
+            -- Do nothing to the UI in combat; PLAYER_REGEN_ENABLED picks this up.
+            pendingRefresh = true
+        else
+            RefreshButtons()
+            HookBookPanels()
+            RefreshBookProfessionPanels()
+        end
         if rail then rail:Show() end
     elseif rail then
         rail:Hide()
@@ -712,6 +1114,10 @@ end
 local function AttachToProfessionsFrame()
     local frame = _G[FRAME_NAME]
     if not frame or frame == professionsFrame then
+        return
+    end
+    if InCombatLockdown() then
+        pendingRefresh = true
         return
     end
 
@@ -730,6 +1136,18 @@ local function AttachToProfessionsFrame()
     end
 end
 
+local function RefreshNow()
+    ScanExtraProfessions()
+    -- Leave Blizzard's UI untouched until a third primary profession is learned.
+    if not debugMode and #extraProfessions <= 2 then return end
+    if InCombatLockdown() then
+        pendingRefresh = true
+        return
+    end
+    AttachToProfessionsFrame()
+    if professionsFrame then UpdateRailVisibility() end
+end
+
 -- Debounce scans triggered by skill changes and profession-window events.
 local function QueueRefresh()
     if scanQueued then return end
@@ -737,11 +1155,7 @@ local function QueueRefresh()
     local delay = C_Timer and C_Timer.After or function(_, callback) callback() end
     delay(0.25, function()
         scanQueued = false
-        ScanExtraProfessions()
-        -- Leave Blizzard's UI untouched until a third primary profession is learned.
-        if #extraProfessions <= 2 then return end
-        AttachToProfessionsFrame()
-        if professionsFrame then UpdateRailVisibility() end
+        RefreshNow()
     end)
 end
 
@@ -759,8 +1173,51 @@ watcher:RegisterEvent("PLAYER_ENTERING_WORLD")
 watcher:RegisterEvent("ADDON_LOADED")
 watcher:RegisterEvent("SKILL_LINES_CHANGED")
 watcher:RegisterEvent("TRADE_SKILL_SHOW")
+watcher:RegisterEvent("PLAYER_REGEN_ENABLED")
+watcher:RegisterEvent("PLAYER_REGEN_DISABLED")
 watcher:SetScript("OnEvent", function(_, event, loadedAddon)
     WatchProfessionWindow()
     if event == "ADDON_LOADED" and loadedAddon ~= ADDON_NAME then return end
+    if event == "PLAYER_REGEN_DISABLED" then
+        -- Blizzard's UI takes over for the fight; rebuild ours when it ends.
+        pendingRefresh = true
+        return
+    end
+    if event == "PLAYER_REGEN_ENABLED" then
+        if not pendingRefresh then return end
+        pendingRefresh = false
+    end
     QueueRefresh()
 end)
+
+SLASH_EXTRAPROFESSIONTABS1 = "/ept"
+SLASH_EXTRAPROFESSIONTABS2 = "/extraprofessiontabs"
+SlashCmdList.EXTRAPROFESSIONTABS = function(msg)
+    local command = Normalize(msg or "")
+    if command == "debug" then
+        debugMode = not debugMode
+        ScanExtraProfessions()
+        if not professionsFrame then
+            print("|cff55ff55Extra Profession Tabs:|r Debug Mode " .. (debugMode and "ENABLED" or "DISABLED") .. ".")
+            return
+        end
+        if debugMode then
+            pendingRefresh = false
+            AttachToProfessionsFrame()
+            if professionsFrame then
+                UpdateRailVisibility()
+                if rail then rail:Show() end
+            end
+            print("|cff55ff55Extra Profession Tabs:|r Debug Mode is ENABLED. Showing all Primary and Secondary Professions at Rank 250/500.")
+        else
+            pendingRefresh = false
+            ScanExtraProfessions()
+            AttachToProfessionsFrame()
+            if professionsFrame then UpdateRailVisibility() end
+            print("|cff55ff55Extra Profession Tabs:|r Debug Mode is DISABLED. Restored real Profession Data.")
+        end
+        return
+    end
+
+    print("|cff55ff55Extra Profession Tabs:|r /ept debug - Toggle fake Cards/Tabs for all Primary and Secondary Professions at Rank 250/500.")
+end
