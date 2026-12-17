@@ -1,0 +1,7 @@
+## Title: Extra Profession Tabs
+## Notes: Adds Tabs and Profession-Book Cards for learned Primary Professions beyond the normal 2 Slot Limit.
+## AllowLoadGameType: camelot
+## Interface: 16001
+## Version: 1.1.0
+
+ExtraProfessionTabs.lua
